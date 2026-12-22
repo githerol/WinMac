@@ -57,6 +57,47 @@ pub(super) const TAG_PIERCINGS: u32 = 0x1B2A_E76C;
 pub(super) const TAG_GLOVES: u32 = 0xEABE_0032;
 pub(super) const TAG_HEADPHONES: u32 = 0xBCC9_A791;
 
+const ALL_CLOTHING_TAGS: &[u32] = &[
+    TAG_HATS,
+    TAG_HELMETS,
+    TAG_BANDANAS,
+    TAG_MASKS,
+    TAG_SHADES,
+    TAG_SPECS,
+    TAG_GOGGLES,
+    TAG_JACKETS,
+    TAG_GILETS,
+    TAG_VESTS,
+    TAG_HOODIES,
+    TAG_SWEATSHIRTS,
+    TAG_TSHIRTS,
+    TAG_SHIRTS,
+    TAG_TANKTOPS,
+    TAG_BODICE,
+    TAG_BRAS,
+    TAG_WRAPS,
+    TAG_PANTS,
+    TAG_SHORTS,
+    TAG_SKIRTS,
+    TAG_UNDIES,
+    TAG_DRESS,
+    TAG_FULLBODY,
+    TAG_COSTUME,
+    TAG_SWIMSUIT,
+    TAG_SHOES,
+    TAG_BOOTS,
+    TAG_SOCKS,
+    TAG_ARMOR,
+    TAG_BACKPACKS,
+    TAG_NECKLACES,
+    TAG_NECKWEAR,
+    TAG_BRACELETS,
+    TAG_WATCHES,
+    TAG_PIERCINGS,
+    TAG_GLOVES,
+    TAG_HEADPHONES,
+];
+
 type KitLookupFn = unsafe extern "C" fn(u8, u32) -> u64;
 type CollLookupFn = unsafe extern "C" fn(u32) -> u64;
 type EntityToPedFn = unsafe extern "C" fn(*const [u64; 2]) -> u64;
@@ -646,7 +687,7 @@ impl WardrobeCtrl {
     }
 
     fn copy_nearby_npc_outfit(&mut self, bound: &Bound, player: Entity, frame: i64) {
-        if bound.get_closest_ped == 0 || bound.copy_ped_outfit_to_collection == 0 {
+        if bound.get_closest_ped == 0 || bound.get_kit_category == 0 {
             say("wardrobe: nearby NPC outfit copy unavailable on this build");
             winmac_hle::trainer::set_wardrobe_status("Unavailable");
             return;
@@ -662,16 +703,52 @@ impl WardrobeCtrl {
             winmac_hle::trainer::set_wardrobe_status("No NPC nearby");
             return;
         };
+        // Read the NPC's outfit into a separate temporary collection so copying never wipes
+        // the player's own head, face, eyes, hair, or body kits.
+        let Some(npc_coll) = self.alloc_collection(bound) else {
+            return;
+        };
+        let _ = self.copy_current_appearance(bound, npc, npc_coll);
+        let npc_clothing: Vec<(u32, u32)> = self
+            .collection_items(npc_coll)
+            .into_iter()
+            .filter(|&(kit, _)| {
+                if kit == 0 {
+                    return false;
+                }
+                let cat = bound.call_raw(bound.get_kit_category, &[u64::from(kit)])[0] as u32;
+                cat != 0 && ALL_CLOTHING_TAGS.contains(&cat)
+            })
+            .collect();
+        self.release_collection(bound, npc_coll);
+        if npc_clothing.is_empty() {
+            say("wardrobe: nearest NPC has no modular clothing items to copy");
+            winmac_hle::trainer::set_wardrobe_status("No modular outfit");
+            return;
+        }
         let Some(coll) = self.alloc_collection(bound) else {
             return;
         };
-        let _ = self.copy_current_appearance(bound, player, coll);
-        let copied = bound.call_raw(
-            bound.copy_ped_outfit_to_collection,
-            &[npc.0, npc.1, u64::from(coll)],
-        )[0] & 0xFF
-            != 0;
-        if !copied {
+        let copied = self.copy_current_appearance(bound, player, coll);
+        let cleared = self.clear_categories(bound, coll, ALL_CLOTHING_TAGS);
+        let mut added = 0usize;
+        for (kit, variant) in npc_clothing {
+            let ok = if variant != 0 {
+                let packed = u64::from(kit) | (u64::from(variant) << 32);
+                bound.call_raw(bound.insert_outfit_collection_item, &[u64::from(coll), packed])[0]
+                    & 0xFF
+                    != 0
+            } else {
+                self.insert_item(bound, coll, kit).0
+            };
+            if ok {
+                added += 1;
+            }
+        }
+        say(&format!(
+            "wardrobe: prepared Copied NPC outfit (copied={copied}, cleared={cleared}, added={added})"
+        ));
+        if added == 0 {
             self.release_collection(bound, coll);
             winmac_hle::trainer::set_wardrobe_status("NPC outfit incompatible");
             return;
